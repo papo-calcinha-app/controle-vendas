@@ -4198,6 +4198,7 @@ function normalizarEstado(){
   }
 }
 function carregarCacheLocal(){
+  try{ minhaBase = JSON.parse(localStorage.getItem(SYNCED_KEY)).data; }catch(e){ minhaBase = null; }
   try{
     const raw = localStorage.getItem(STORAGE_KEY);
     S = raw ? JSON.parse(raw) : estadoPadrao();
@@ -4222,7 +4223,7 @@ function datarPedidosFeitos(){
 function nomePedido(c){ return c.consorcioId || c.status==='finalizado' || pedidoJaFeito(c) ? 'Pedido '+formatDate(c.data).slice(0,5) : 'Pedido a fazer'; }
 function salvar(){
   datarPedidosFeitos();
-  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(estadoParaPersistir())); }catch(e){}
+  guardarLocal(estadoParaPersistir());
   clearTimeout(salvarTimer);
   salvarTimer = setTimeout(salvarNoDrive, 400);
 }
@@ -4442,23 +4443,28 @@ function salvarNoDrive(){
 // Guarda a cópia do que o Drive já confirmou ter recebido. Na próxima abertura,
 // o que existe só no aparelho (venda lançada sem internet, por exemplo) é
 // reconhecido por não estar nessa cópia, e não é apagado pelo que veio do Drive.
+// "minhaBase" = o que ESTA tela sabe que está no Drive. Fica na memória de cada tela: o celular pode ter
+// duas abertas (navegador e ícone) dividindo o armazenamento, e usar a base gravada pela outra fazia a tela
+// antiga entender que o lançamento novo tinha sido apagado aqui, e apagava do Drive.
+let minhaBase = null;
 function marcarSincronizado(dados){
-  try{ localStorage.setItem(SYNCED_KEY, JSON.stringify({ email:(currentUser&&currentUser.email)||'', data:dados })); }catch(e){}
+  minhaBase = JSON.parse(JSON.stringify(dados));
+  try{ localStorage.setItem(SYNCED_KEY, JSON.stringify({ email:(currentUser&&currentUser.email)||'', data:minhaBase })); }catch(e){}
+}
+// O que fica no aparelho vai sempre junto da base da mesma tela, para a próxima abertura juntar certo.
+function guardarLocal(dados){
+  try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(dados)); }catch(e){}
+  if(minhaBase) try{ localStorage.setItem(SYNCED_KEY, JSON.stringify({ email:(currentUser&&currentUser.email)||'', data:minhaBase })); }catch(e){}
 }
 
 // Junta, no S em memória, o que mudou no Drive desde o último salvamento confirmado
-// (itens criados, editados ou apagados em outro aparelho) com o que mudou aqui.
-// Só mexe nas listas de dados; retorna true se algo mudou. Sem cópia confirmada da
-// mesma conta, não há como saber o que foi apagado de propósito, então só grava.
+// (itens criados, editados ou apagados em outro aparelho ou outra tela) com o que mudou aqui.
+// Só mexe nas listas de dados; retorna true se algo mudou.
 async function juntarComDriveAntesDeSalvar(local){
-  let sync=null;
-  try{ sync=JSON.parse(localStorage.getItem(SYNCED_KEY)||'null'); }catch(e){}
-  const email=(currentUser&&currentUser.email)||'';
-  if(!sync || !sync.data || sync.email!==email) return false;
   const remoto = await lerArquivo(dadosFileId);
   if(!remoto || typeof remoto!=='object') return false;
   const juntado = JSON.parse(JSON.stringify(remoto));
-  mesclarNaoSincronizado(juntado, local, sync.data);
+  mesclarNaoSincronizado(juntado, local, minhaBase || {});   // sem base: não apaga nada
   let mudou=false;
   for(const c of COLECOES_DADOS){
     if(!Array.isArray(juntado[c]) || !Array.isArray(S[c])) continue;
@@ -4488,9 +4494,10 @@ async function salvarNoDriveUmaVez(){
     // tinha sido apagada em outro aparelho (quem salva por último vencia).
     const mudouPeloDrive = await juntarComDriveAntesDeSalvar(dados);
     if(mudouPeloDrive) dados = estadoParaPersistir();
-    try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(dados)); }catch(e){}
+    guardarLocal(dados);
     await salvarArquivoDrive(dadosFileId, dados);
     marcarSincronizado(dados);
+    caixaArquivarConfirmados();
     // Se já há outra gravação na fila, o "salvo" final vem da última.
     if(!salvarNoDrivePendente){
       const agora = new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
@@ -4590,11 +4597,13 @@ function aplicarDadosDoDrive(drive){
   try{ sync=JSON.parse(localStorage.getItem(SYNCED_KEY)||'null'); }catch(e){}
   const email=(currentUser&&currentUser.email)||'';
   let mudou=false;
+  const doDrive=JSON.parse(JSON.stringify(drive));
   // Só junta se há uma cópia "já confirmada" da mesma conta; sem ela não há como
   // saber o que foi apagado de propósito em outro aparelho.
   if(local && sync && sync.data && sync.email===email) mudou=mesclarNaoSincronizado(drive, local, sync.data);
   S=drive; normalizarEstado();
   if(!mudou) marcarSincronizado(estadoParaPersistir());
+  else minhaBase=doDrive;   // a base é o que veio do Drive, sem o que ainda falta subir
   return mudou;
 }
 
@@ -4632,7 +4641,7 @@ async function iniciarDrive(){
     }
   }
   if(ok){
-    try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(estadoParaPersistir())); }catch(e){}
+    guardarLocal(estadoParaPersistir());
     mostrarApp();
     setSyncStatus('✓ conectado');
     if(precisaSalvar) salvarNoDrive();   // devolve ao Drive o que estava só neste aparelho
@@ -7766,19 +7775,41 @@ async function caixaAtualizar(forcar){
   caixaBusy = true; caixaUltima = Date.now();
   try{
     caixaLista = (await caixaChamar({acao:'listar'})).pedidos || []; caixaErro = '';
-    // Pedido que já virou venda (o aviso ao Google tinha falhado): tira da caixa e arquiva como aceito.
+    // Pedido que já virou venda não aparece de novo; só sai da caixa quando o Drive confirmar a venda.
     const jaLancados = new Set(S.vendas.map(v=>v.origemPedidoId).filter(Boolean));
-    const repetidos = caixaLista.filter(p=>jaLancados.has(p.id));
-    if(repetidos.length){
-      caixaLista = caixaLista.filter(p=>!jaLancados.has(p.id));
-      repetidos.forEach(p=>caixaChamar({acao:'aceitar', id:p.id}).catch(()=>{}));
-    }
+    const lancados = caixaLista.filter(p=>jaLancados.has(p.id));
+    caixaLista = caixaLista.filter(p=>!jaLancados.has(p.id));
+    lancados.forEach(p=>{ caixaAguardando.add(p.id); caixaReporFotos(p).catch(()=>{}); });
+    caixaArquivarConfirmados();
   }
   catch(e){ caixaErro = e.message==='senha' ? 'Senha errada' : 'Sem conexão'; }
   caixaBusy = false;
   renderCaixaCard();
   if(document.getElementById('modal-caixa').classList.contains('open')) renderCaixaModal();
   caixaPreCarregar();
+}
+// O pedido só sai da caixa (vai para "Aceitos") depois que o Drive confirmou a venda e as fotos dela.
+// Se o app fechar antes, ele continua guardado na caixa.
+const caixaAguardando = new Set(), caixaAvisando = new Set();
+function caixaArquivarConfirmados(){
+  if(!caixaCfg() || !caixaAguardando.size) return;
+  let vendas = [];
+  try{ vendas = JSON.parse(localStorage.getItem(SYNCED_KEY)).data.vendas || []; }catch(e){}
+  vendas.forEach(v=>{
+    const id = v.origemPedidoId;
+    if(!id || !caixaAguardando.has(id) || caixaAvisando.has(id) || !(v.fotos||[]).every(f=>f.driveId)) return;
+    caixaAvisando.add(id);
+    caixaChamar({acao:'aceitar', id}).then(()=>{ caixaAguardando.delete(id); delete caixaFotos[id]; }).catch(()=>{}).finally(()=>caixaAvisando.delete(id));
+  });
+}
+// O app fechou antes de as fotos subirem: busca de novo na caixa e grava.
+async function caixaReporFotos(p){
+  const v = S.vendas.find(x=>x.origemPedidoId===p.id); if(!v) return;
+  const falta = f=>!f.driveId && !f.data;
+  if(!(v.fotos||[]).some(falta)) return;
+  const dados = await caixaBuscarFotos(p);
+  v.fotos.forEach(f=>{ const m = /etiqueta-(\d+)/.exec(f.name||''); if(m && falta(f) && dados[m[1]-1]) f.data = dados[m[1]-1]; });
+  salvar();
 }
 function renderCaixaCard(){
   const el = document.getElementById('caixa-card'); if(!el) return;
@@ -7942,7 +7973,7 @@ function zoomFotoCaixa(id,i){
 }
 async function aceitarRecebido(id){
   const p = (caixaLista||[]).find(x=>x.id===id); if(!p || caixaBusy) return;
-  if(S.vendas.some(v=>v.origemPedidoId===id)){ toast('Esse pedido já foi lançado'); caixaLista = caixaLista.filter(x=>x.id!==id); caixaChamar({acao:'aceitar', id}).catch(()=>{}); renderCaixaModal(); renderCaixaCard(); return; }
+  if(S.vendas.some(v=>v.origemPedidoId===id)){ toast('Esse pedido já foi lançado'); caixaLista = caixaLista.filter(x=>x.id!==id); caixaAguardando.add(id); caixaArquivarConfirmados(); renderCaixaModal(); renderCaixaCard(); return; }
   if(!S.lotes.some(l=>l.status==='aberto')){ toast('Cadastre um lote aberto em Produtos antes de aceitar'); return; }
   caixaBusy = true; toast('Buscando as fotos…');
   const fotos = [];
@@ -7974,8 +8005,8 @@ async function aceitarRecebido(id){
 function concluirRecebido(){
   const id = pedidoRecebidoAtual; pedidoRecebidoAtual = null;
   if(!id) return;
-  caixaLista = (caixaLista||[]).filter(x=>x.id!==id); delete caixaFotos[id];
-  caixaChamar({acao:'aceitar', id}).catch(()=>{ toast('Lançado, mas não consegui avisar a caixa. Descarte o pedido lá.'); });
+  caixaLista = (caixaLista||[]).filter(x=>x.id!==id);
+  caixaAguardando.add(id);   // sai da caixa quando o Drive confirmar (caixaArquivarConfirmados)
   go('vendas');
 }
 async function descartarRecebido(id){
